@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="shared_media" path="lochat_shared_media/" />
+    <cache-path name="playable_videos" path="lochat_playable_videos/" />
+    <cache-path name="qr_codes" path="lochat_qr/" />
+    <cache-path name="app_updates" path="lochat_updates/" />
+</paths>
