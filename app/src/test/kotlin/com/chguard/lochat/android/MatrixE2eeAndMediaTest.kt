@@ -1476,4 +1476,80 @@ class MatrixE2eeAndMediaTest {
         assertEquals(0, decoded.installedCount)
         assertEquals(0, decoded.totalCount)
     }
+
+    @Test
+    fun animatedGifEncoder_256x256HighEntropyMultiFrame_roundtripsPastLzwCode512And4096() {
+        val w = 256
+        val h = 256
+        val frameCount = 4
+        val frames = (0 until frameCount).map { frameIdx ->
+            val px = IntArray(w * h)
+            val blockX0 = 32 + frameIdx * 40
+            val blockX1 = blockX0 + 48
+            for (y in 16 until (h - 16)) {
+                for (x in 16 until (w - 16)) {
+                    val isMovingBlock = x in blockX0 until blockX1 && y in 96 until 160
+                    val r = if (isMovingBlock) 250 else ((x * 5 + frameIdx * 37) and 0xFF)
+                    val g = if (isMovingBlock) (40 + frameIdx * 60).coerceAtMost(255) else ((y * 7 + x) and 0xFF)
+                    val b = if (isMovingBlock) 20 else (((x xor y) * 11 + frameIdx * 53) and 0xFF)
+                    px[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            GifFrame(w, h, px, delayCentiseconds = 10)
+        }
+
+        val gifBytes = AnimatedGifEncoder.encode(w, h, frames, loopCount = 0)
+        assertEquals("GIF89a", String(gifBytes, 0, 6, Charsets.US_ASCII))
+        assertEquals(0x3B, gifBytes.last().toInt() and 0xFF)
+
+        val readers = javax.imageio.ImageIO.getImageReadersByFormatName("gif")
+        assertTrue("JDK GIF reader missing", readers.hasNext())
+        val reader = readers.next()
+        try {
+            javax.imageio.ImageIO.createImageInputStream(gifBytes.inputStream()).use { iis ->
+                reader.input = iis
+                assertEquals(frameCount, reader.getNumImages(true))
+
+                val decoded0 = reader.read(0)
+                val decoded1 = reader.read(1)
+                val decoded3 = reader.read(3)
+
+                assertEquals(w, decoded0.width)
+                assertEquals(h, decoded0.height)
+                // Border stays transparent
+                assertEquals(0, (decoded0.getRGB(4, 4) ushr 24) and 0xFF)
+                // Lower-right area stays opaque & decodes cleanly even after LZW Clear/512/1024/2048/4096 transitions
+                assertEquals(255, (decoded3.getRGB(220, 220) ushr 24) and 0xFF)
+
+                // Moving block shifts horizontally across frames (different red intensity at block0 vs block3)
+                val pxAtBlock0InFrame0 = decoded0.getRGB(48, 128)
+                val pxAtBlock3InFrame3 = decoded3.getRGB(168, 128)
+                assertTrue(((pxAtBlock0InFrame0 ushr 16) and 0xFF) > 190)
+                assertTrue(((pxAtBlock3InFrame3 ushr 16) and 0xFF) > 190)
+                assertTrue(decoded0.getRGB(48, 128) != decoded1.getRGB(48, 128))
+            }
+        } finally {
+            reader.dispose()
+        }
+    }
+
+    @Test
+    fun telegramStickerPackKindClassifier_distinguishesTgsWebmStaticAndMixed() {
+        assertEquals(
+            com.chguard.lochat.android.data.StickerStoreManager.TelegramStickerPackKind.TGS_ANIMATED,
+            com.chguard.lochat.android.data.StickerStoreManager.classifyTelegramStickerPackKind(24, 0, 0),
+        )
+        assertEquals(
+            com.chguard.lochat.android.data.StickerStoreManager.TelegramStickerPackKind.WEBM_VIDEO,
+            com.chguard.lochat.android.data.StickerStoreManager.classifyTelegramStickerPackKind(0, 30, 0),
+        )
+        assertEquals(
+            com.chguard.lochat.android.data.StickerStoreManager.TelegramStickerPackKind.STATIC_WEBP,
+            com.chguard.lochat.android.data.StickerStoreManager.classifyTelegramStickerPackKind(0, 0, 18),
+        )
+        assertEquals(
+            com.chguard.lochat.android.data.StickerStoreManager.TelegramStickerPackKind.MIXED,
+            com.chguard.lochat.android.data.StickerStoreManager.classifyTelegramStickerPackKind(10, 5, 0),
+        )
+    }
 }

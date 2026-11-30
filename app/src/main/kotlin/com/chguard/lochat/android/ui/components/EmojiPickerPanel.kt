@@ -90,6 +90,7 @@ import com.airbnb.lottie.compose.LottieAnimation
 import com.airbnb.lottie.compose.LottieCompositionSpec
 import com.airbnb.lottie.compose.LottieConstants
 import com.airbnb.lottie.compose.rememberLottieComposition
+import com.chguard.lochat.android.data.StickerStoreManager
 import com.chguard.lochat.android.data.model.RoomMember
 import com.chguard.lochat.android.data.model.StickerItem
 import com.chguard.lochat.android.data.model.StickerPack
@@ -99,6 +100,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 data class EmojiCategory(
@@ -559,6 +561,7 @@ fun StickerPackImportDialog(
     savedBotToken: String,
     isBusy: Boolean,
     onDismiss: () -> Unit,
+    onPreviewTelegramPack: suspend (linkOrSlug: String, botToken: String) -> Result<StickerStoreManager.TelegramStickerPackPreview>,
     onImportTelegram: (linkOrSlug: String, botToken: String) -> Unit,
     onImportLocalFiles: (packTitle: String, uris: List<Uri>) -> Unit,
 ) {
@@ -568,6 +571,33 @@ fun StickerPackImportDialog(
     var showTokenEditor by remember(savedBotToken) { mutableStateOf(savedBotToken.isBlank()) }
     var customTitle by remember { mutableStateOf("") }
     var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var isCheckingPreview by remember { mutableStateOf(false) }
+    var packPreview by remember { mutableStateOf<StickerStoreManager.TelegramStickerPackPreview?>(null) }
+    var previewError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(modeTab, telegramInput, botTokenInput) {
+        val raw = telegramInput.trim()
+        if (modeTab != 0 || raw.length < 3) {
+            isCheckingPreview = false
+            packPreview = null
+            previewError = null
+            return@LaunchedEffect
+        }
+        isCheckingPreview = true
+        previewError = null
+        delay(420)
+        onPreviewTelegramPack(raw, botTokenInput.trim()).fold(
+            onSuccess = {
+                packPreview = it
+                previewError = null
+            },
+            onFailure = { err ->
+                packPreview = null
+                previewError = err.message
+            },
+        )
+        isCheckingPreview = false
+    }
 
     val multiFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -638,6 +668,112 @@ fun StickerPackImportDialog(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
+
+                    val preview = packPreview
+                    val errText = previewError
+                    if (isCheckingPreview || preview != null || !errText.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            when {
+                                isCheckingPreview -> {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                        Text(
+                                            text = "Đang kiểm tra loại sticker…",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                preview != null -> {
+                                    val (badgeText, badgeContainer, badgeContent) = when (preview.kind) {
+                                        StickerStoreManager.TelegramStickerPackKind.TGS_ANIMATED -> Triple(
+                                            "Động 60fps (.tgs)",
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                        StickerStoreManager.TelegramStickerPackKind.WEBM_VIDEO -> Triple(
+                                            "Video (.webm → GIF)",
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                        )
+                                        StickerStoreManager.TelegramStickerPackKind.STATIC_WEBP -> Triple(
+                                            "Ảnh tĩnh (.webp)",
+                                            MaterialTheme.colorScheme.secondaryContainer,
+                                            MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
+                                        StickerStoreManager.TelegramStickerPackKind.MIXED -> Triple(
+                                            "Hỗn hợp (${preview.tgsCount} .tgs · ${preview.webmCount} .webm · ${preview.staticCount} tĩnh)",
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                        StickerStoreManager.TelegramStickerPackKind.PUBLIC_PREVIEW -> Triple(
+                                            "Nhập Bot Token để xem rõ .tgs / .webm",
+                                            MaterialTheme.colorScheme.surfaceVariant,
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = preview.title,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (preview.totalCount > 0) {
+                                                Text(
+                                                    text = "${preview.totalCount} sticker",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            color = badgeContainer,
+                                            shape = RoundedCornerShape(6.dp),
+                                        ) {
+                                            Text(
+                                                text = badgeText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = badgeContent,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                !errText.isNullOrBlank() -> {
+                                    Text(
+                                        text = errText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     if (showTokenEditor) {
                         OutlinedTextField(

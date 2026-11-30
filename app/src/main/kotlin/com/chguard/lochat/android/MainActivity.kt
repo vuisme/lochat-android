@@ -545,6 +545,9 @@ private fun LoChatRootApp(
                             savedBotToken = telegramBotToken,
                             isBusy = isImportingStickers,
                             onDismiss = { showStickerImportDialog = false },
+                            onPreviewTelegramPack = { link, token ->
+                                vm.previewTelegramStickerPack(link, token)
+                            },
                             onImportTelegram = { link, token ->
                                 showStickerImportDialog = false
                                 vm.importTelegramStickerPack(link, token)

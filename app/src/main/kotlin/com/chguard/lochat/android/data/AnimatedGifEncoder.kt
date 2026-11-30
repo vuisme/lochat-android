@@ -394,6 +394,9 @@ object AnimatedGifEncoder {
             }
 
             writeBits(prefix, codeBits)
+            if (nextCode > maxCodeForBits && codeBits < 12) {
+                codeBits++
+            }
             writeBits(eoiCode, codeBits)
             flushBits()
             flushSubBlock()

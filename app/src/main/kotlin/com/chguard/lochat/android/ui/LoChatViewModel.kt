@@ -1462,6 +1462,12 @@ class LoChatViewModel(
         }
     }
 
+    suspend fun previewTelegramStickerPack(
+        linkOrSlug: String,
+        botToken: String,
+    ): Result<com.chguard.lochat.android.data.StickerStoreManager.TelegramStickerPackPreview> =
+        container.stickerStore.previewTelegramStickerPack(linkOrSlug.trim(), botToken.trim())
+
     fun importTelegramStickerPack(
         linkOrSlug: String,
         botToken: String,

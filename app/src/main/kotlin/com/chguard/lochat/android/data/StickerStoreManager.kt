@@ -53,7 +53,43 @@ class StickerStoreManager(
     companion object {
         const val FAVORITES_PACK_ID = "favorites"
         const val BUILTIN_PACK_ID = "lochat_builtin_v1"
+
+        internal fun classifyTelegramStickerPackKind(
+            tgsCount: Int,
+            webmCount: Int,
+            staticCount: Int,
+        ): TelegramStickerPackKind {
+            val nonZeroKinds = (if (tgsCount > 0) 1 else 0) +
+                (if (webmCount > 0) 1 else 0) +
+                (if (staticCount > 0) 1 else 0)
+            return when {
+                nonZeroKinds > 1 -> TelegramStickerPackKind.MIXED
+                tgsCount > 0 -> TelegramStickerPackKind.TGS_ANIMATED
+                webmCount > 0 -> TelegramStickerPackKind.WEBM_VIDEO
+                staticCount > 0 -> TelegramStickerPackKind.STATIC_WEBP
+                else -> TelegramStickerPackKind.PUBLIC_PREVIEW
+            }
+        }
     }
+
+    enum class TelegramStickerPackKind {
+        TGS_ANIMATED,
+        WEBM_VIDEO,
+        STATIC_WEBP,
+        MIXED,
+        PUBLIC_PREVIEW,
+    }
+
+    data class TelegramStickerPackPreview(
+        val slug: String,
+        val title: String,
+        val totalCount: Int,
+        val tgsCount: Int,
+        val webmCount: Int,
+        val staticCount: Int,
+        val kind: TelegramStickerPackKind,
+        val hasBotToken: Boolean,
+    )
 
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val mutex = Mutex()
@@ -189,15 +225,12 @@ class StickerStoreManager(
             )
         }
 
-        val cacheKey = "${sha256Hex(rawBytes).take(24)}_v1"
+        val cacheKey = "${sha256Hex(rawBytes).take(24)}_v2"
         val cachedGif = File(compatGifCacheDir, "$cacheKey.gif")
-        val cachedThumb = File(compatGifCacheDir, "${cacheKey}_thumb.png")
 
         if (cachedGif.isFile && cachedGif.length() > 0L) {
             val gifBytes = runCatching { cachedGif.readBytes() }.getOrNull()
             if (gifBytes != null && gifBytes.isNotEmpty()) {
-                val thumbBytes = cachedThumb.takeIf { it.isFile && it.length() > 0L }
-                    ?.let { runCatching { it.readBytes() }.getOrNull() }
                 val (w, h) = decodeImageBounds(gifBytes)
                 return@withContext PreparedStickerPayload(
                     bytes = gifBytes,
@@ -205,8 +238,8 @@ class StickerStoreManager(
                     width = w,
                     height = h,
                     localPreviewPath = cachedGif.absolutePath,
-                    thumbnailBytes = thumbBytes,
-                    thumbnailMimeType = if (thumbBytes != null) "image/png" else null,
+                    thumbnailBytes = null,
+                    thumbnailMimeType = null,
                     canReuseItemMxc = false,
                 )
             }
@@ -241,25 +274,14 @@ class StickerStoreManager(
                 }
             }.onFailure { tmpGif.delete() }
 
-            if (transcoded.thumbnailPngBytes.isNotEmpty()) {
-                val tmpThumb = File(compatGifCacheDir, "${cacheKey}_thumb.png.tmp")
-                runCatching {
-                    tmpThumb.writeBytes(transcoded.thumbnailPngBytes)
-                    if (!tmpThumb.renameTo(cachedThumb)) {
-                        cachedThumb.writeBytes(transcoded.thumbnailPngBytes)
-                        tmpThumb.delete()
-                    }
-                }.onFailure { tmpThumb.delete() }
-            }
-
             return@withContext PreparedStickerPayload(
                 bytes = transcoded.gifBytes,
                 mimeType = "image/gif",
                 width = transcoded.width,
                 height = transcoded.height,
                 localPreviewPath = cachedGif.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: item.localFilePath,
-                thumbnailBytes = transcoded.thumbnailPngBytes,
-                thumbnailMimeType = "image/png",
+                thumbnailBytes = null,
+                thumbnailMimeType = null,
                 canReuseItemMxc = false,
             )
         }
@@ -338,6 +360,83 @@ class StickerStoreManager(
             val next = _packs.value.filterNot { it.id == packId }
             _packs.value = next
             persistManifestLocked(next)
+        }
+    }
+
+    suspend fun previewTelegramStickerPack(
+        rawLinkOrSlug: String,
+        overrideBotToken: String? = null,
+    ): Result<TelegramStickerPackPreview> = withContext(Dispatchers.IO) {
+        runCatching {
+            val slug = extractTelegramPackSlug(rawLinkOrSlug)
+                ?: error("Link gói Telegram không hợp lệ.")
+            val token = overrideBotToken?.trim()?.takeIf { it.isNotEmpty() }
+                ?: _telegramBotToken.value.trim().takeIf { it.isNotEmpty() }
+
+            if (!token.isNullOrBlank()) {
+                val setUrl = "https://api.telegram.org/bot$token/getStickerSet?name=$slug"
+                val setJsonObj = httpClient.newCall(Request.Builder().url(setUrl).get().build()).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val parsed = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                    if (!resp.isSuccessful || parsed?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
+                        val desc = parsed?.get("description")?.jsonPrimitive?.content ?: "HTTP ${resp.code}"
+                        error(desc)
+                    }
+                    parsed["result"]?.jsonObject ?: error("Không đọc được thông tin gói.")
+                }
+
+                val title = setJsonObj["title"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() } ?: slug
+                val arr = setJsonObj["stickers"]?.jsonArray ?: error("Gói sticker trống.")
+                var tgsCount = 0
+                var webmCount = 0
+                var staticCount = 0
+                for (elem in arr) {
+                    val st = elem.jsonObject
+                    when {
+                        st["is_animated"]?.jsonPrimitive?.booleanOrNull == true -> tgsCount++
+                        st["is_video"]?.jsonPrimitive?.booleanOrNull == true -> webmCount++
+                        else -> staticCount++
+                    }
+                }
+                return@runCatching TelegramStickerPackPreview(
+                    slug = slug,
+                    title = title,
+                    totalCount = arr.size,
+                    tgsCount = tgsCount,
+                    webmCount = webmCount,
+                    staticCount = staticCount,
+                    kind = classifyTelegramStickerPackKind(tgsCount, webmCount, staticCount),
+                    hasBotToken = true,
+                )
+            }
+
+            val html = httpClient.newCall(
+                Request.Builder()
+                    .url("https://t.me/addstickers/$slug")
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+                    .get()
+                    .build()
+            ).execute().use { resp ->
+                if (!resp.isSuccessful) error("Không truy cập được gói (HTTP ${resp.code}).")
+                resp.body?.string().orEmpty()
+            }
+            val titleMatch = Regex("""<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.trim()
+                ?.removePrefix("Add sticker set ")
+                ?.removeSuffix(" on Telegram")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: slug
+            TelegramStickerPackPreview(
+                slug = slug,
+                title = titleMatch,
+                totalCount = 0,
+                tgsCount = 0,
+                webmCount = 0,
+                staticCount = 0,
+                kind = TelegramStickerPackKind.PUBLIC_PREVIEW,
+                hasBotToken = false,
+            )
         }
     }
 
