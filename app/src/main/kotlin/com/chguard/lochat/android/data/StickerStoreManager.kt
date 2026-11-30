@@ -20,12 +20,17 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -70,6 +75,11 @@ class StickerStoreManager(
                 else -> TelegramStickerPackKind.PUBLIC_PREVIEW
             }
         }
+
+        internal fun shouldPrewarmVideoStickerItem(
+            mimeType: String,
+            localFilePath: String?,
+        ): Boolean = AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode(mimeType, localFilePath)
     }
 
     enum class TelegramStickerPackKind {
@@ -93,6 +103,9 @@ class StickerStoreManager(
 
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val mutex = Mutex()
+    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val prewarmStarted = AtomicBoolean(false)
+    private val transcodeLocks = ConcurrentHashMap<String, Mutex>()
     private val rootDir = File(context.filesDir, "lochat_stickers").apply { mkdirs() }
     private val compatGifCacheDir = File(rootDir, "compat_gif_cache").apply { mkdirs() }
     private val manifestFile = File(rootDir, "packs_manifest_v2.json")
@@ -147,6 +160,7 @@ class StickerStoreManager(
             _packs.value = merged
             persistManifestLocked(merged)
         }
+        launchBackgroundPrewarmForVideoStickers()
     }
 
     suspend fun updateTelegramBotToken(token: String) {
@@ -227,73 +241,99 @@ class StickerStoreManager(
 
         val cacheKey = "${sha256Hex(rawBytes).take(24)}_v2"
         val cachedGif = File(compatGifCacheDir, "$cacheKey.gif")
+        val lockKey = item.localFilePath?.takeIf { it.isNotBlank() } ?: cacheKey
+        val itemLock = transcodeLocks.computeIfAbsent(lockKey) { Mutex() }
 
-        if (cachedGif.isFile && cachedGif.length() > 0L) {
-            val gifBytes = runCatching { cachedGif.readBytes() }.getOrNull()
-            if (gifBytes != null && gifBytes.isNotEmpty()) {
-                val (w, h) = decodeImageBounds(gifBytes)
-                return@withContext PreparedStickerPayload(
-                    bytes = gifBytes,
+        return@withContext itemLock.withLock {
+            // 1. Check if background pre-render already converted sibling `<name>.gif` in pack dir
+            val siblingGif = item.localFilePath?.let(::File)?.let { orig ->
+                File(orig.parentFile, "${orig.nameWithoutExtension}.gif")
+            }
+            if (siblingGif != null && siblingGif.isFile && siblingGif.length() > 0L) {
+                val gifBytes = runCatching { siblingGif.readBytes() }.getOrNull()
+                if (gifBytes != null && gifBytes.isNotEmpty()) {
+                    val (w, h) = decodeImageBounds(gifBytes)
+                    return@withLock PreparedStickerPayload(
+                        bytes = gifBytes,
+                        mimeType = "image/gif",
+                        width = w,
+                        height = h,
+                        localPreviewPath = siblingGif.absolutePath,
+                        thumbnailBytes = null,
+                        thumbnailMimeType = null,
+                        canReuseItemMxc = false,
+                    )
+                }
+            }
+
+            // 2. Check compat GIF cache
+            if (cachedGif.isFile && cachedGif.length() > 0L) {
+                val gifBytes = runCatching { cachedGif.readBytes() }.getOrNull()
+                if (gifBytes != null && gifBytes.isNotEmpty()) {
+                    val (w, h) = decodeImageBounds(gifBytes)
+                    return@withLock PreparedStickerPayload(
+                        bytes = gifBytes,
+                        mimeType = "image/gif",
+                        width = w,
+                        height = h,
+                        localPreviewPath = cachedGif.absolutePath,
+                        thumbnailBytes = null,
+                        thumbnailMimeType = null,
+                        canReuseItemMxc = false,
+                    )
+                }
+            }
+
+            val isWebm = lowerMime.contains("webm") || lowerPath.endsWith(".webm")
+
+            val transcoded = if (isWebm) {
+                val localFile = item.localFilePath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+                if (localFile != null) {
+                    AnimatedStickerTranscoder.transcodeWebmToGif(localFile)
+                } else {
+                    val tmp = File(compatGifCacheDir, "tmp_$cacheKey.webm")
+                    try {
+                        tmp.writeBytes(rawBytes)
+                        AnimatedStickerTranscoder.transcodeWebmToGif(tmp)
+                    } finally {
+                        tmp.delete()
+                    }
+                }
+            } else {
+                AnimatedStickerTranscoder.transcodeLottieJsonToGif(rawBytes)
+            }
+
+            if (transcoded != null && transcoded.gifBytes.isNotEmpty()) {
+                val tmpGif = File(compatGifCacheDir, "$cacheKey.gif.tmp")
+                runCatching {
+                    tmpGif.writeBytes(transcoded.gifBytes)
+                    if (!tmpGif.renameTo(cachedGif)) {
+                        cachedGif.writeBytes(transcoded.gifBytes)
+                        tmpGif.delete()
+                    }
+                }.onFailure { tmpGif.delete() }
+
+                return@withLock PreparedStickerPayload(
+                    bytes = transcoded.gifBytes,
                     mimeType = "image/gif",
-                    width = w,
-                    height = h,
-                    localPreviewPath = cachedGif.absolutePath,
+                    width = transcoded.width,
+                    height = transcoded.height,
+                    localPreviewPath = cachedGif.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: item.localFilePath,
                     thumbnailBytes = null,
                     thumbnailMimeType = null,
                     canReuseItemMxc = false,
                 )
             }
-        }
 
-        val isWebm = lowerMime.contains("webm") || lowerPath.endsWith(".webm")
-
-        val transcoded = if (isWebm) {
-            val localFile = item.localFilePath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
-            if (localFile != null) {
-                AnimatedStickerTranscoder.transcodeWebmToGif(localFile)
-            } else {
-                val tmp = File(compatGifCacheDir, "tmp_$cacheKey.webm")
-                try {
-                    tmp.writeBytes(rawBytes)
-                    AnimatedStickerTranscoder.transcodeWebmToGif(tmp)
-                } finally {
-                    tmp.delete()
-                }
-            }
-        } else {
-            AnimatedStickerTranscoder.transcodeLottieJsonToGif(rawBytes)
-        }
-
-        if (transcoded != null && transcoded.gifBytes.isNotEmpty()) {
-            val tmpGif = File(compatGifCacheDir, "$cacheKey.gif.tmp")
-            runCatching {
-                tmpGif.writeBytes(transcoded.gifBytes)
-                if (!tmpGif.renameTo(cachedGif)) {
-                    cachedGif.writeBytes(transcoded.gifBytes)
-                    tmpGif.delete()
-                }
-            }.onFailure { tmpGif.delete() }
-
-            return@withContext PreparedStickerPayload(
-                bytes = transcoded.gifBytes,
-                mimeType = "image/gif",
-                width = transcoded.width,
-                height = transcoded.height,
-                localPreviewPath = cachedGif.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: item.localFilePath,
-                thumbnailBytes = null,
-                thumbnailMimeType = null,
-                canReuseItemMxc = false,
+            PreparedStickerPayload(
+                bytes = rawBytes,
+                mimeType = item.mimeType,
+                width = item.width,
+                height = item.height,
+                localPreviewPath = item.localFilePath,
+                canReuseItemMxc = true,
             )
         }
-
-        PreparedStickerPayload(
-            bytes = rawBytes,
-            mimeType = item.mimeType,
-            width = item.width,
-            height = item.height,
-            localPreviewPath = item.localFilePath,
-            canReuseItemMxc = true,
-        )
     }
 
     suspend fun addFavoriteSticker(
@@ -307,26 +347,39 @@ class StickerStoreManager(
             val unpackedBytes = maybeGunzipTgsToLottieJson(bytes, mimeType)
             val effectiveMime = if (unpackedBytes !== bytes || mimeType == "image/tgs") "image/tgs" else mimeType.ifBlank { "image/webp" }
             val hash = sha256Hex(unpackedBytes).take(20)
-            val ext = extensionForMime(effectiveMime)
-            val outFile = File(favDir, "fav_$hash.$ext")
-            if (!outFile.exists()) {
-                outFile.writeBytes(unpackedBytes)
-            }
-            val (w, h) = if (effectiveMime == "image/tgs" || effectiveMime.startsWith("video/")) {
-                512 to 512
+            val newItem = if (effectiveMime.startsWith("video/", ignoreCase = true) || effectiveMime.contains("webm", ignoreCase = true)) {
+                saveWebmAsReadyGifOrFallback(
+                    packDir = favDir,
+                    baseName = "fav_$hash",
+                    rawBytes = unpackedBytes,
+                    id = "fav_$hash",
+                    label = label.trim().ifBlank { "Sticker" },
+                    emoji = "⭐",
+                    fallbackW = 512,
+                    fallbackH = 512,
+                )
             } else {
-                decodeImageBounds(unpackedBytes)
+                val ext = extensionForMime(effectiveMime)
+                val outFile = File(favDir, "fav_$hash.$ext")
+                if (!outFile.exists()) {
+                    outFile.writeBytes(unpackedBytes)
+                }
+                val (w, h) = if (effectiveMime == "image/tgs") {
+                    512 to 512
+                } else {
+                    decodeImageBounds(unpackedBytes)
+                }
+                StickerItem(
+                    id = "fav_$hash",
+                    label = label.trim().ifBlank { "Sticker" },
+                    emoji = "⭐",
+                    localFilePath = outFile.absolutePath,
+                    mxcUrl = mxcUrl?.takeIf { it.startsWith("mxc://") },
+                    mimeType = effectiveMime,
+                    width = w,
+                    height = h,
+                )
             }
-            val newItem = StickerItem(
-                id = "fav_$hash",
-                label = label.trim().ifBlank { "Sticker" },
-                emoji = "⭐",
-                localFilePath = outFile.absolutePath,
-                mxcUrl = mxcUrl?.takeIf { it.startsWith("mxc://") },
-                mimeType = effectiveMime,
-                width = w,
-                height = h,
-            )
 
             mutex.withLock {
                 val current = _packs.value.toMutableList()
@@ -560,16 +613,15 @@ class StickerStoreManager(
                             )
                         }
                         isVideoWebm || filePath.endsWith(".webm", ignoreCase = true) -> {
-                            val localFile = File(packDir, "st_${idx}_$slug.webm")
-                            localFile.writeBytes(rawBytes)
-                            StickerItem(
+                            saveWebmAsReadyGifOrFallback(
+                                packDir = packDir,
+                                baseName = "st_${idx}_$slug",
+                                rawBytes = rawBytes,
                                 id = "${packId}_$idx",
                                 label = "$emoji $packTitle",
                                 emoji = emoji,
-                                localFilePath = localFile.absolutePath,
-                                mimeType = "video/webm",
-                                width = w,
-                                height = h,
+                                fallbackW = w,
+                                fallbackH = h,
                             )
                         }
                         else -> {
@@ -895,15 +947,15 @@ class StickerStoreManager(
                     )
                 }
                 "webm" -> {
-                    val out = File(packDir, "m_${idx}.webm")
-                    out.writeBytes(rawBytes)
-                    StickerItem(
+                    saveWebmAsReadyGifOrFallback(
+                        packDir = packDir,
+                        baseName = "m_${idx}",
+                        rawBytes = rawBytes,
                         id = "${packId}_m$idx",
                         label = baseLabel,
-                        localFilePath = out.absolutePath,
-                        mimeType = "video/webm",
-                        width = 512,
-                        height = 512,
+                        emoji = "✨",
+                        fallbackW = 512,
+                        fallbackH = 512,
                     )
                 }
                 else -> {
@@ -921,6 +973,138 @@ class StickerStoreManager(
                 }
             }
         }.getOrNull()
+    }
+
+    private fun saveWebmAsReadyGifOrFallback(
+        packDir: File,
+        baseName: String,
+        rawBytes: ByteArray,
+        id: String,
+        label: String,
+        emoji: String,
+        fallbackW: Int,
+        fallbackH: Int,
+    ): StickerItem {
+        val outGif = File(packDir, "$baseName.gif")
+        val tmpWebm = File(packDir, "$baseName.tmp.webm")
+        try {
+            tmpWebm.writeBytes(rawBytes)
+            val transcoded = AnimatedStickerTranscoder.transcodeWebmToGif(tmpWebm)
+            if (transcoded != null && transcoded.gifBytes.isNotEmpty()) {
+                val tmpGif = File(packDir, "$baseName.tmp.gif")
+                tmpGif.writeBytes(transcoded.gifBytes)
+                if (!tmpGif.renameTo(outGif)) {
+                    outGif.writeBytes(transcoded.gifBytes)
+                    tmpGif.delete()
+                }
+                return StickerItem(
+                    id = id,
+                    label = label,
+                    emoji = emoji,
+                    localFilePath = outGif.absolutePath,
+                    mimeType = "image/gif",
+                    width = transcoded.width,
+                    height = transcoded.height,
+                )
+            }
+        } catch (_: Throwable) {
+            // Fallback cleanly to storing raw .webm below
+        } finally {
+            tmpWebm.delete()
+        }
+
+        val fallbackWebm = File(packDir, "$baseName.webm")
+        fallbackWebm.writeBytes(rawBytes)
+        return StickerItem(
+            id = id,
+            label = label,
+            emoji = emoji,
+            localFilePath = fallbackWebm.absolutePath,
+            mimeType = "video/webm",
+            width = fallbackW,
+            height = fallbackH,
+        )
+    }
+
+    /**
+     * Silently pre-renders any existing legacy `.webm` stickers already saved on disk into
+     * ready-to-send `image/gif` files sequentially in the background so tapping send is instant.
+     */
+    private fun launchBackgroundPrewarmForVideoStickers() {
+        if (!prewarmStarted.compareAndSet(false, true)) return
+        prewarmScope.launch {
+            val snapshot = _packs.value.toList()
+            for (pack in snapshot) {
+                if (pack.isBuiltIn || pack.isInstalling) continue
+                for (item in pack.items) {
+                    if (!shouldPrewarmVideoStickerItem(item.mimeType, item.localFilePath)) continue
+                    val webmPath = item.localFilePath ?: continue
+                    val webmFile = File(webmPath)
+                    if (!webmFile.isFile || webmFile.length() <= 0L) continue
+
+                    val lock = transcodeLocks.computeIfAbsent(webmPath) { Mutex() }
+                    lock.withLock {
+                        val outGif = File(webmFile.parentFile, "${webmFile.nameWithoutExtension}.gif")
+                        var converted = false
+                        var targetW = item.width
+                        var targetH = item.height
+
+                        if (outGif.isFile && outGif.length() > 0L) {
+                            val (w, h) = decodeImageBounds(outGif.readBytes())
+                            targetW = w
+                            targetH = h
+                            converted = true
+                        } else if (webmFile.isFile) {
+                            val res = runCatching {
+                                AnimatedStickerTranscoder.transcodeWebmToGif(webmFile)
+                            }.getOrNull()
+                            if (res != null && res.gifBytes.isNotEmpty()) {
+                                val tmpGif = File(webmFile.parentFile, "${webmFile.nameWithoutExtension}.tmp.gif")
+                                runCatching {
+                                    tmpGif.writeBytes(res.gifBytes)
+                                    if (!tmpGif.renameTo(outGif)) {
+                                        outGif.writeBytes(res.gifBytes)
+                                        tmpGif.delete()
+                                    }
+                                    targetW = res.width
+                                    targetH = res.height
+                                    converted = outGif.isFile && outGif.length() > 0L
+                                }.onFailure { tmpGif.delete() }
+                            }
+                        }
+
+                        if (converted) {
+                            mutex.withLock {
+                                val updatedPacks = _packs.value.map { existingPack ->
+                                    if (existingPack.id != pack.id) {
+                                        existingPack
+                                    } else {
+                                        existingPack.copy(
+                                            items = existingPack.items.map { existingItem ->
+                                                if (existingItem.id != item.id) {
+                                                    existingItem
+                                                } else {
+                                                    existingItem.copy(
+                                                        localFilePath = outGif.absolutePath,
+                                                        mimeType = "image/gif",
+                                                        mxcUrl = null,
+                                                        width = targetW,
+                                                        height = targetH,
+                                                    )
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                                _packs.value = updatedPacks
+                                persistManifestLocked(updatedPacks)
+                            }
+                            runCatching { webmFile.delete() }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun upsertTransientPack(transientPack: StickerPack) {

@@ -1552,4 +1552,14 @@ class MatrixE2eeAndMediaTest {
             com.chguard.lochat.android.data.StickerStoreManager.classifyTelegramStickerPackKind(10, 5, 0),
         )
     }
+
+    @Test
+    fun stickerStorePrewarmFilter_targetsOnlyVideoStickersLeavingGifTgsWebpUntouched() {
+        assertTrue(com.chguard.lochat.android.data.StickerStoreManager.shouldPrewarmVideoStickerItem("video/webm", "/packs/st_0.webm"))
+        assertTrue(com.chguard.lochat.android.data.StickerStoreManager.shouldPrewarmVideoStickerItem("application/octet-stream", "/packs/st_1.webm"))
+        assertFalse(com.chguard.lochat.android.data.StickerStoreManager.shouldPrewarmVideoStickerItem("image/gif", "/packs/st_0.gif"))
+        assertFalse(com.chguard.lochat.android.data.StickerStoreManager.shouldPrewarmVideoStickerItem("image/tgs", "/packs/st_0.json"))
+        assertFalse(com.chguard.lochat.android.data.StickerStoreManager.shouldPrewarmVideoStickerItem("image/webp", "/packs/st_0.webp"))
+        assertFalse(com.chguard.lochat.android.data.StickerStoreManager.shouldPrewarmVideoStickerItem("image/png", "/packs/st_0.png"))
+    }
 }
