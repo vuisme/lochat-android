@@ -1,6 +1,9 @@
 package com.chguard.lochat.android
 
 import androidx.compose.ui.graphics.Color
+import com.chguard.lochat.android.data.AnimatedGifEncoder
+import com.chguard.lochat.android.data.AnimatedStickerTranscoder
+import com.chguard.lochat.android.data.GifFrame
 import com.chguard.lochat.android.data.crypto.MatrixCryptoEngine
 import com.chguard.lochat.android.data.model.MessageContent
 import com.chguard.lochat.android.data.model.PresenceState
@@ -1329,5 +1332,148 @@ class MatrixE2eeAndMediaTest {
         assertFalse(AppUpdateManager.isRemoteVersionNewer("1.0.0", "v1.0.0"))
         assertFalse(AppUpdateManager.isRemoteVersionNewer("1.0.0", "v1.0.0-rc1"))
         assertFalse(AppUpdateManager.isRemoteVersionNewer("1.2.0", "v1.1.9"))
+    }
+
+    @Test
+    fun animatedGifEncoder_writesValidGif89aWithTransparencyLoopAndMultiFrameDecode() {
+        val w = 32
+        val h = 32
+        val frame0 = IntArray(w * h) { 0x00000000 }
+        val frame1 = IntArray(w * h) { 0x00000000 }
+        val frame2 = IntArray(w * h) { 0x00000000 }
+
+        for (y in 4 until 28) {
+            for (x in 4 until 28) {
+                frame0[y * w + x] = 0xFFFF2244.toInt()
+                frame1[y * w + x] = if ((x + y) % 2 == 0) 0xFF11AAFF.toInt() else 0xFFFFCC00.toInt()
+                frame2[y * w + x] = 0xFF22CC66.toInt()
+            }
+        }
+
+        val gifBytes = AnimatedGifEncoder.encode(
+            width = w,
+            height = h,
+            frames = listOf(
+                GifFrame(w, h, frame0, delayCentiseconds = 8),
+                GifFrame(w, h, frame1, delayCentiseconds = 10),
+                GifFrame(w, h, frame2, delayCentiseconds = 12),
+            ),
+            loopCount = 0,
+        )
+
+        // Verify GIF89a header, Netscape 2.0 application extension, Graphic Control Extension (0x09), trailer 0x3B
+        assertTrue(gifBytes.size > 800)
+        assertEquals("GIF89a", String(gifBytes, 0, 6, Charsets.US_ASCII))
+        assertEquals(0x3B, gifBytes.last().toInt() and 0xFF)
+        assertTrue(String(gifBytes, Charsets.US_ASCII).contains("NETSCAPE2.0"))
+
+        var gceCount = 0
+        for (i in 0 until gifBytes.size - 4) {
+            if (gifBytes[i] == 0x21.toByte() &&
+                gifBytes[i + 1] == 0xF9.toByte() &&
+                gifBytes[i + 2] == 0x04.toByte() &&
+                gifBytes[i + 3] == 0x09.toByte()
+            ) {
+                gceCount++
+            }
+        }
+        assertEquals(3, gceCount)
+
+        // Verify JVM ImageIO GIF reader decodes all 3 frames cleanly with transparent corner + colored center
+        val readers = javax.imageio.ImageIO.getImageReadersByFormatName("gif")
+        if (readers.hasNext()) {
+            val reader = readers.next()
+            javax.imageio.ImageIO.createImageInputStream(gifBytes.inputStream()).use { iis ->
+                reader.input = iis
+                assertEquals(3, reader.getNumImages(true))
+                val img0 = reader.read(0)
+                val img2 = reader.read(2)
+                assertEquals(w, img0.width)
+                assertEquals(h, img0.height)
+                assertEquals(0, (img0.getRGB(0, 0) ushr 24) and 0xFF)
+                val center0 = img0.getRGB(16, 16)
+                assertEquals(255, (center0 ushr 24) and 0xFF)
+                assertTrue(((center0 ushr 16) and 0xFF) > 200)
+                val center2 = img2.getRGB(16, 16)
+                assertTrue(((center2 ushr 8) and 0xFF) > 180)
+            }
+            reader.dispose()
+        }
+    }
+
+    @Test
+    fun animatedStickerTranscoder_detectsOnlyVideoFormatsIncompatibleWithOfficialLoChat() {
+        assertTrue(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("video/webm", null))
+        assertTrue(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("video/mp4", null))
+        assertTrue(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("application/octet-stream", "/cache/st_0.webm"))
+
+        // `.tgs` is native 60fps Lottie JSON in LoChat's Dimension store (`image/tgs`), so no GIF downgrade needed
+        assertFalse(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("image/tgs", "/cache/st_0.tgs"))
+        assertFalse(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("application/x-tgsticker", null))
+        assertFalse(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("application/octet-stream", "/cache/st_0.json"))
+        assertFalse(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("image/gif", "/cache/st_0.gif"))
+        assertFalse(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("image/webp", "/cache/st_0.webp"))
+        assertFalse(AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode("image/png", "/cache/st_0.png"))
+    }
+
+    @Test
+    fun stickerEventPayload_matchesLoChatDimensionFormatForTgsAndTranscodedGif() {
+        val tgsPayload = MatrixClientEngine.buildStickerEventPayload(
+            body = "✨ Quack",
+            mxcUri = "mxc://lochat.com/tgs_lottie_1",
+            mimeType = "image/tgs",
+            sizeBytes = 18_432,
+            width = 256,
+            height = 256,
+        )
+        assertEquals("✨ Quack", tgsPayload["body"]?.jsonPrimitive?.content)
+        assertEquals("mxc://lochat.com/tgs_lottie_1", tgsPayload["url"]?.jsonPrimitive?.content)
+        assertFalse(tgsPayload.containsKey("file"))
+        val tgsInfo = tgsPayload["info"]!!.jsonObject
+        assertEquals("image/tgs", tgsInfo["mimetype"]?.jsonPrimitive?.content)
+        assertEquals(256, tgsInfo["w"]?.jsonPrimitive?.intOrNull)
+        assertEquals(256, tgsInfo["h"]?.jsonPrimitive?.intOrNull)
+        assertEquals("mxc://lochat.com/tgs_lottie_1", tgsInfo["thumbnail_url"]?.jsonPrimitive?.content)
+        assertEquals("image/tgs", tgsInfo["thumbnail_info"]!!.jsonObject["mimetype"]?.jsonPrimitive?.content)
+
+        val webmGifPayload = MatrixClientEngine.buildStickerEventPayload(
+            body = "🔥 Meme",
+            mxcUri = "mxc://lochat.com/transcoded_gif_1",
+            mimeType = "image/gif",
+            sizeBytes = 94_200,
+            width = 256,
+            height = 256,
+            thumbnailMxcUri = "mxc://lochat.com/transcoded_thumb_1",
+            thumbnailMimeType = "image/png",
+            thumbnailSizeBytes = 14_100,
+        )
+        assertEquals("mxc://lochat.com/transcoded_gif_1", webmGifPayload["url"]?.jsonPrimitive?.content)
+        assertFalse(webmGifPayload.containsKey("file"))
+        val gifInfo = webmGifPayload["info"]!!.jsonObject
+        assertEquals("image/gif", gifInfo["mimetype"]?.jsonPrimitive?.content)
+        assertEquals("mxc://lochat.com/transcoded_thumb_1", gifInfo["thumbnail_url"]?.jsonPrimitive?.content)
+        assertEquals("image/png", gifInfo["thumbnail_info"]!!.jsonObject["mimetype"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun stickerPackTransientInstallState_isExcludedFromManifestSerialization() {
+        val pack = com.chguard.lochat.android.data.model.StickerPack(
+            id = "tg_animals",
+            title = "Animals",
+            sourceSlug = "Animals",
+            isInstalling = true,
+            installedCount = 7,
+            totalCount = 30,
+        )
+        val encoded = Json.encodeToString(pack)
+        assertFalse(encoded.contains("isInstalling"))
+        assertFalse(encoded.contains("installedCount"))
+        assertFalse(encoded.contains("totalCount"))
+
+        val decoded = Json.decodeFromString<com.chguard.lochat.android.data.model.StickerPack>(encoded)
+        assertEquals("tg_animals", decoded.id)
+        assertFalse(decoded.isInstalling)
+        assertEquals(0, decoded.installedCount)
+        assertEquals(0, decoded.totalCount)
     }
 }

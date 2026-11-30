@@ -58,6 +58,7 @@ class StickerStoreManager(
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val mutex = Mutex()
     private val rootDir = File(context.filesDir, "lochat_stickers").apply { mkdirs() }
+    private val compatGifCacheDir = File(rootDir, "compat_gif_cache").apply { mkdirs() }
     private val manifestFile = File(rootDir, "packs_manifest_v2.json")
     private val legacyManifestFile = File(rootDir, "packs_manifest_v1.json")
     private val mxcCacheFile = File(rootDir, "sticker_mxc_cache_v1.json")
@@ -129,6 +130,148 @@ class StickerStoreManager(
             mxcByHash[key] = mxcUrl
             runCatching { mxcCacheFile.writeText(json.encodeToString(mxcByHash.toMap())) }
         }
+    }
+
+    data class PreparedStickerPayload(
+        val bytes: ByteArray,
+        val mimeType: String,
+        val width: Int,
+        val height: Int,
+        val localPreviewPath: String?,
+        val thumbnailBytes: ByteArray? = null,
+        val thumbnailMimeType: String? = null,
+        val canReuseItemMxc: Boolean = true,
+    )
+
+    /**
+     * Prepares a sticker payload matching LoChat's official `dimension.lochat.com` / `m.sticker` spec:
+     * - `.tgs` / Lottie JSON -> uncompressed UTF-8 Lottie JSON (`image/tgs`, 60fps vector, `256x256`).
+     * - `.webm` / video stickers -> transcoded transparent animated GIF (`image/gif`) + PNG thumbnail (`image/png`).
+     * - `.webp` / `.gif` / `.png` -> kept lossless as-is.
+     */
+    suspend fun prepareStickerForSend(
+        item: StickerItem,
+        rawBytes: ByteArray,
+    ): PreparedStickerPayload = withContext(Dispatchers.Default) {
+        val lowerMime = item.mimeType.lowercase(Locale.US).trim()
+        val lowerPath = item.localFilePath?.lowercase(Locale.US)?.trim().orEmpty()
+        val isTgsLottie = lowerMime == "image/tgs" ||
+            lowerMime == "application/x-tgsticker" ||
+            lowerMime == "application/json" ||
+            lowerPath.endsWith(".tgs") ||
+            lowerPath.endsWith(".json")
+
+        if (isTgsLottie) {
+            val lottieJsonBytes = maybeGunzipTgsToLottieJson(rawBytes, item.mimeType)
+            val normW = if (item.width > 256) (item.width / 2).coerceIn(128, 256) else item.width.coerceIn(128, 256)
+            val normH = if (item.height > 256) (item.height / 2).coerceIn(128, 256) else item.height.coerceIn(128, 256)
+            return@withContext PreparedStickerPayload(
+                bytes = lottieJsonBytes,
+                mimeType = "image/tgs",
+                width = normW,
+                height = normH,
+                localPreviewPath = item.localFilePath,
+                thumbnailBytes = null,
+                thumbnailMimeType = null,
+                canReuseItemMxc = true,
+            )
+        }
+
+        if (!AnimatedStickerTranscoder.isAnimatedFormatNeedingGifTranscode(item.mimeType, item.localFilePath)) {
+            val (w, h) = decodeImageBounds(rawBytes)
+            return@withContext PreparedStickerPayload(
+                bytes = rawBytes,
+                mimeType = item.mimeType.ifBlank { "image/webp" },
+                width = if (item.width > 0) item.width else w,
+                height = if (item.height > 0) item.height else h,
+                localPreviewPath = item.localFilePath,
+                canReuseItemMxc = true,
+            )
+        }
+
+        val cacheKey = "${sha256Hex(rawBytes).take(24)}_v1"
+        val cachedGif = File(compatGifCacheDir, "$cacheKey.gif")
+        val cachedThumb = File(compatGifCacheDir, "${cacheKey}_thumb.png")
+
+        if (cachedGif.isFile && cachedGif.length() > 0L) {
+            val gifBytes = runCatching { cachedGif.readBytes() }.getOrNull()
+            if (gifBytes != null && gifBytes.isNotEmpty()) {
+                val thumbBytes = cachedThumb.takeIf { it.isFile && it.length() > 0L }
+                    ?.let { runCatching { it.readBytes() }.getOrNull() }
+                val (w, h) = decodeImageBounds(gifBytes)
+                return@withContext PreparedStickerPayload(
+                    bytes = gifBytes,
+                    mimeType = "image/gif",
+                    width = w,
+                    height = h,
+                    localPreviewPath = cachedGif.absolutePath,
+                    thumbnailBytes = thumbBytes,
+                    thumbnailMimeType = if (thumbBytes != null) "image/png" else null,
+                    canReuseItemMxc = false,
+                )
+            }
+        }
+
+        val isWebm = lowerMime.contains("webm") || lowerPath.endsWith(".webm")
+
+        val transcoded = if (isWebm) {
+            val localFile = item.localFilePath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+            if (localFile != null) {
+                AnimatedStickerTranscoder.transcodeWebmToGif(localFile)
+            } else {
+                val tmp = File(compatGifCacheDir, "tmp_$cacheKey.webm")
+                try {
+                    tmp.writeBytes(rawBytes)
+                    AnimatedStickerTranscoder.transcodeWebmToGif(tmp)
+                } finally {
+                    tmp.delete()
+                }
+            }
+        } else {
+            AnimatedStickerTranscoder.transcodeLottieJsonToGif(rawBytes)
+        }
+
+        if (transcoded != null && transcoded.gifBytes.isNotEmpty()) {
+            val tmpGif = File(compatGifCacheDir, "$cacheKey.gif.tmp")
+            runCatching {
+                tmpGif.writeBytes(transcoded.gifBytes)
+                if (!tmpGif.renameTo(cachedGif)) {
+                    cachedGif.writeBytes(transcoded.gifBytes)
+                    tmpGif.delete()
+                }
+            }.onFailure { tmpGif.delete() }
+
+            if (transcoded.thumbnailPngBytes.isNotEmpty()) {
+                val tmpThumb = File(compatGifCacheDir, "${cacheKey}_thumb.png.tmp")
+                runCatching {
+                    tmpThumb.writeBytes(transcoded.thumbnailPngBytes)
+                    if (!tmpThumb.renameTo(cachedThumb)) {
+                        cachedThumb.writeBytes(transcoded.thumbnailPngBytes)
+                        tmpThumb.delete()
+                    }
+                }.onFailure { tmpThumb.delete() }
+            }
+
+            return@withContext PreparedStickerPayload(
+                bytes = transcoded.gifBytes,
+                mimeType = "image/gif",
+                width = transcoded.width,
+                height = transcoded.height,
+                localPreviewPath = cachedGif.takeIf { it.isFile && it.length() > 0L }?.absolutePath ?: item.localFilePath,
+                thumbnailBytes = transcoded.thumbnailPngBytes,
+                thumbnailMimeType = "image/png",
+                canReuseItemMxc = false,
+            )
+        }
+
+        PreparedStickerPayload(
+            bytes = rawBytes,
+            mimeType = item.mimeType,
+            width = item.width,
+            height = item.height,
+            localPreviewPath = item.localFilePath,
+            canReuseItemMxc = true,
+        )
     }
 
     suspend fun addFavoriteSticker(
@@ -206,18 +349,36 @@ class StickerStoreManager(
             val slug = extractTelegramPackSlug(rawLinkOrSlug)
                 ?: error("Link gói Telegram không hợp lệ (ví dụ: https://t.me/addstickers/Animals).")
 
-            val token = overrideBotToken?.trim()?.takeIf { it.isNotEmpty() }
-                ?: _telegramBotToken.value.trim().takeIf { it.isNotEmpty() }
+            val packId = "tg_${slug.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]"), "_")}"
+            upsertTransientPack(
+                StickerPack(
+                    id = packId,
+                    title = slug,
+                    sourceSlug = slug,
+                    items = emptyList(),
+                    isInstalling = true,
+                    installedCount = 0,
+                    totalCount = 0,
+                )
+            )
 
-            if (overrideBotToken != null && overrideBotToken.trim().isNotEmpty()) {
-                updateTelegramBotToken(overrideBotToken.trim())
+            try {
+                val token = overrideBotToken?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: _telegramBotToken.value.trim().takeIf { it.isNotEmpty() }
+
+                if (overrideBotToken != null && overrideBotToken.trim().isNotEmpty()) {
+                    updateTelegramBotToken(overrideBotToken.trim())
+                }
+
+                if (!token.isNullOrBlank()) {
+                    return@runCatching importViaTelegramBotApi(slug, token)
+                }
+
+                importViaPublicTelegramWebPage(slug)
+            } catch (t: Throwable) {
+                removeTransientPackIfInstalling(packId)
+                throw t
             }
-
-            if (!token.isNullOrBlank()) {
-                return@runCatching importViaTelegramBotApi(slug, token)
-            }
-
-            importViaPublicTelegramWebPage(slug)
         }
     }
 
@@ -245,85 +406,113 @@ class StickerStoreManager(
             mkdirs()
         }
 
+        val batch = stickersArr.take(60)
+        upsertTransientPack(
+            StickerPack(
+                id = packId,
+                title = packTitle,
+                sourceSlug = slug,
+                items = emptyList(),
+                isInstalling = true,
+                installedCount = 0,
+                totalCount = batch.size,
+            )
+        )
+
         val downloadedItems = ArrayList<StickerItem>()
-        for ((idx, elem) in stickersArr.take(60).withIndex()) {
+        for ((idx, elem) in batch.withIndex()) {
             val st = elem.jsonObject
             val isAnimatedTgs = st["is_animated"]?.jsonPrimitive?.booleanOrNull == true
             val isVideoWebm = st["is_video"]?.jsonPrimitive?.booleanOrNull == true
             val emoji = st["emoji"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: "✨"
 
             // ALWAYS fetch primary full-resolution 512x512 `file_id` (NEVER tiny 100x100 `thumbnail`!)
-            val primaryFileId = st["file_id"]?.jsonPrimitive?.content ?: continue
+            val primaryFileId = st["file_id"]?.jsonPrimitive?.content
             val w = (st["width"]?.jsonPrimitive?.intOrNull ?: 512).coerceAtLeast(256)
             val h = (st["height"]?.jsonPrimitive?.intOrNull ?: 512).coerceAtLeast(256)
 
-            val downloaded = runCatching {
-                val infoUrl = "https://api.telegram.org/bot$botToken/getFile?file_id=$primaryFileId"
-                val filePath = httpClient.newCall(Request.Builder().url(infoUrl).get().build()).execute().use { r ->
-                    if (!r.isSuccessful) return@use null
-                    json.parseToJsonElement(r.body?.string().orEmpty())
-                        .jsonObject["result"]?.jsonObject?.get("file_path")?.jsonPrimitive?.content
-                } ?: return@runCatching null
+            val downloaded = if (primaryFileId != null) {
+                runCatching {
+                    val infoUrl = "https://api.telegram.org/bot$botToken/getFile?file_id=$primaryFileId"
+                    val filePath = httpClient.newCall(Request.Builder().url(infoUrl).get().build()).execute().use { r ->
+                        if (!r.isSuccessful) return@use null
+                        json.parseToJsonElement(r.body?.string().orEmpty())
+                            .jsonObject["result"]?.jsonObject?.get("file_path")?.jsonPrimitive?.content
+                    } ?: return@runCatching null
 
-                val dlUrl = "https://api.telegram.org/file/bot$botToken/$filePath"
-                val rawBytes = httpClient.newCall(Request.Builder().url(dlUrl).get().build()).execute().use { r ->
-                    if (!r.isSuccessful) null else r.body?.bytes()
-                } ?: return@runCatching null
+                    val dlUrl = "https://api.telegram.org/file/bot$botToken/$filePath"
+                    val rawBytes = httpClient.newCall(Request.Builder().url(dlUrl).get().build()).execute().use { r ->
+                        if (!r.isSuccessful) null else r.body?.bytes()
+                    } ?: return@runCatching null
 
-                when {
-                    isAnimatedTgs || filePath.endsWith(".tgs", ignoreCase = true) -> {
-                        val lottieJsonBytes = gunzipBytes(rawBytes)
-                        val localFile = File(packDir, "st_${idx}_$slug.json")
-                        localFile.writeBytes(lottieJsonBytes)
-                        StickerItem(
-                            id = "${packId}_$idx",
-                            label = "$emoji $packTitle",
-                            emoji = emoji,
-                            localFilePath = localFile.absolutePath,
-                            mimeType = "image/tgs",
-                            width = w,
-                            height = h,
-                        )
-                    }
-                    isVideoWebm || filePath.endsWith(".webm", ignoreCase = true) -> {
-                        val localFile = File(packDir, "st_${idx}_$slug.webm")
-                        localFile.writeBytes(rawBytes)
-                        StickerItem(
-                            id = "${packId}_$idx",
-                            label = "$emoji $packTitle",
-                            emoji = emoji,
-                            localFilePath = localFile.absolutePath,
-                            mimeType = "video/webm",
-                            width = w,
-                            height = h,
-                        )
-                    }
-                    else -> {
-                        val ext = filePath.substringAfterLast('.', "webp").lowercase(Locale.US)
-                        val mime = when (ext) {
-                            "png" -> "image/png"
-                            "gif" -> "image/gif"
-                            "jpg", "jpeg" -> "image/jpeg"
-                            else -> "image/webp"
+                    when {
+                        isAnimatedTgs || filePath.endsWith(".tgs", ignoreCase = true) -> {
+                            val lottieJsonBytes = gunzipBytes(rawBytes)
+                            val localFile = File(packDir, "st_${idx}_$slug.json")
+                            localFile.writeBytes(lottieJsonBytes)
+                            StickerItem(
+                                id = "${packId}_$idx",
+                                label = "$emoji $packTitle",
+                                emoji = emoji,
+                                localFilePath = localFile.absolutePath,
+                                mimeType = "image/tgs",
+                                width = w,
+                                height = h,
+                            )
                         }
-                        val localFile = File(packDir, "st_${idx}_$slug.$ext")
-                        localFile.writeBytes(rawBytes)
-                        StickerItem(
-                            id = "${packId}_$idx",
-                            label = "$emoji $packTitle",
-                            emoji = emoji,
-                            localFilePath = localFile.absolutePath,
-                            mimeType = mime,
-                            width = w,
-                            height = h,
-                        )
+                        isVideoWebm || filePath.endsWith(".webm", ignoreCase = true) -> {
+                            val localFile = File(packDir, "st_${idx}_$slug.webm")
+                            localFile.writeBytes(rawBytes)
+                            StickerItem(
+                                id = "${packId}_$idx",
+                                label = "$emoji $packTitle",
+                                emoji = emoji,
+                                localFilePath = localFile.absolutePath,
+                                mimeType = "video/webm",
+                                width = w,
+                                height = h,
+                            )
+                        }
+                        else -> {
+                            val ext = filePath.substringAfterLast('.', "webp").lowercase(Locale.US)
+                            val mime = when (ext) {
+                                "png" -> "image/png"
+                                "gif" -> "image/gif"
+                                "jpg", "jpeg" -> "image/jpeg"
+                                else -> "image/webp"
+                            }
+                            val localFile = File(packDir, "st_${idx}_$slug.$ext")
+                            localFile.writeBytes(rawBytes)
+                            StickerItem(
+                                id = "${packId}_$idx",
+                                label = "$emoji $packTitle",
+                                emoji = emoji,
+                                localFilePath = localFile.absolutePath,
+                                mimeType = mime,
+                                width = w,
+                                height = h,
+                            )
+                        }
                     }
-                }
-            }.getOrNull()
+                }.getOrNull()
+            } else {
+                null
+            }
 
             if (downloaded != null) {
                 downloadedItems.add(downloaded)
             }
+            upsertTransientPack(
+                StickerPack(
+                    id = packId,
+                    title = packTitle,
+                    sourceSlug = slug,
+                    items = downloadedItems.toList(),
+                    isInstalling = true,
+                    installedCount = idx + 1,
+                    totalCount = batch.size,
+                )
+            )
         }
 
         if (downloadedItems.isEmpty()) {
@@ -335,6 +524,9 @@ class StickerStoreManager(
             title = packTitle,
             sourceSlug = slug,
             items = downloadedItems,
+            isInstalling = false,
+            installedCount = downloadedItems.size,
+            totalCount = downloadedItems.size,
         )
         saveOrReplacePack(newPack)
         return newPack
@@ -377,8 +569,20 @@ class StickerStoreManager(
             mkdirs()
         }
         val items = ArrayList<StickerItem>()
+        val targetUrls = imageUrls.take(50)
+        upsertTransientPack(
+            StickerPack(
+                id = packId,
+                title = titleMatch,
+                sourceSlug = slug,
+                items = emptyList(),
+                isInstalling = true,
+                installedCount = 0,
+                totalCount = targetUrls.size,
+            )
+        )
 
-        imageUrls.take(50).forEachIndexed { idx, imgUrl ->
+        targetUrls.forEachIndexed { idx, imgUrl ->
             runCatching {
                 val bytes = httpClient.newCall(Request.Builder().url(imgUrl).get().build()).execute().use { r ->
                     if (!r.isSuccessful) null else r.body?.bytes()
@@ -402,13 +606,32 @@ class StickerStoreManager(
                     )
                 )
             }
+            upsertTransientPack(
+                StickerPack(
+                    id = packId,
+                    title = titleMatch,
+                    sourceSlug = slug,
+                    items = items.toList(),
+                    isInstalling = true,
+                    installedCount = idx + 1,
+                    totalCount = targetUrls.size,
+                )
+            )
         }
 
         if (items.isEmpty()) {
             error("Hãy nhập Telegram Bot Token (@BotFather) để tải gói '$slug' chất lượng gốc 512px & ảnh động.")
         }
 
-        val pack = StickerPack(id = packId, title = titleMatch, sourceSlug = slug, items = items)
+        val pack = StickerPack(
+            id = packId,
+            title = titleMatch,
+            sourceSlug = slug,
+            items = items,
+            isInstalling = false,
+            installedCount = items.size,
+            totalCount = items.size,
+        )
         saveOrReplacePack(pack)
         return pack
     }
@@ -425,69 +648,115 @@ class StickerStoreManager(
             val cleanTitle = packTitle.trim().ifBlank { "Sticker của tôi" }
             val packId = "custom_${UUID.randomUUID().toString().take(8)}"
             val packDir = File(rootDir, packId).apply { mkdirs() }
-            val resolver = context.contentResolver
-            val items = ArrayList<StickerItem>()
-            val supportedExts = setOf("tgs", "json", "webm", "webp", "gif", "png", "jpg", "jpeg")
+            upsertTransientPack(
+                StickerPack(
+                    id = packId,
+                    title = cleanTitle,
+                    items = emptyList(),
+                    isInstalling = true,
+                    installedCount = 0,
+                    totalCount = uris.size,
+                )
+            )
+            try {
+                val resolver = context.contentResolver
+                val items = ArrayList<StickerItem>()
+                val supportedExts = setOf("tgs", "json", "webm", "webp", "gif", "png", "jpg", "jpeg")
 
-            for (uri in uris) {
-                var displayName = "sticker"
-                resolver.query(uri, null, null, null, null)?.use { c ->
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && c.moveToFirst()) {
-                        displayName = c.getString(idx) ?: displayName
-                    }
-                }
-                val mime = resolver.getType(uri).orEmpty()
-                val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
-
-                if (displayName.endsWith(".zip", ignoreCase = true) || mime.contains("zip", ignoreCase = true)) {
-                    ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null && items.size < 80) {
-                            val entryName = entry.name.substringAfterLast('/')
-                            val ext = entryName.substringAfterLast('.', "").lowercase(Locale.US)
-                            if (!entry.isDirectory && ext in supportedExts) {
-                                val bos = ByteArrayOutputStream()
-                                zis.copyTo(bos)
-                                val entryBytes = bos.toByteArray()
-                                if (entryBytes.isNotEmpty()) {
-                                    saveSingleManualStickerEntry(
-                                        packId = packId,
-                                        packDir = packDir,
-                                        idx = items.size,
-                                        baseLabel = entryName.substringBeforeLast('.').ifBlank { cleanTitle },
-                                        ext = ext,
-                                        rawBytes = entryBytes,
-                                    )?.let { items.add(it) }
-                                }
-                            }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
+                for ((uriIdx, uri) in uris.withIndex()) {
+                    var displayName = "sticker"
+                    resolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) {
+                            displayName = c.getString(idx) ?: displayName
                         }
                     }
-                } else {
-                    val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US).let {
-                        if (it in supportedExts) it else extensionForMime(mime)
+                    val mime = resolver.getType(uri).orEmpty()
+                    val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
+
+                    if (displayName.endsWith(".zip", ignoreCase = true) || mime.contains("zip", ignoreCase = true)) {
+                        ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null && items.size < 80) {
+                                val entryName = entry.name.substringAfterLast('/')
+                                val ext = entryName.substringAfterLast('.', "").lowercase(Locale.US)
+                                if (!entry.isDirectory && ext in supportedExts) {
+                                    val bos = ByteArrayOutputStream()
+                                    zis.copyTo(bos)
+                                    val entryBytes = bos.toByteArray()
+                                    if (entryBytes.isNotEmpty()) {
+                                        saveSingleManualStickerEntry(
+                                            packId = packId,
+                                            packDir = packDir,
+                                            idx = items.size,
+                                            baseLabel = entryName.substringBeforeLast('.').ifBlank { cleanTitle },
+                                            ext = ext,
+                                            rawBytes = entryBytes,
+                                        )?.let {
+                                            items.add(it)
+                                            if (items.size % 4 == 0) {
+                                                upsertTransientPack(
+                                                    StickerPack(
+                                                        id = packId,
+                                                        title = cleanTitle,
+                                                        items = items.toList(),
+                                                        isInstalling = true,
+                                                        installedCount = items.size,
+                                                        totalCount = 0,
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
+                            }
+                        }
+                    } else {
+                        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US).let {
+                            if (it in supportedExts) it else extensionForMime(mime)
+                        }
+                        saveSingleManualStickerEntry(
+                            packId = packId,
+                            packDir = packDir,
+                            idx = items.size,
+                            baseLabel = displayName.substringBeforeLast('.').ifBlank { cleanTitle },
+                            ext = ext,
+                            rawBytes = rawBytes,
+                        )?.let { items.add(it) }
+                        upsertTransientPack(
+                            StickerPack(
+                                id = packId,
+                                title = cleanTitle,
+                                items = items.toList(),
+                                isInstalling = true,
+                                installedCount = uriIdx + 1,
+                                totalCount = uris.size,
+                            )
+                        )
                     }
-                    saveSingleManualStickerEntry(
-                        packId = packId,
-                        packDir = packDir,
-                        idx = items.size,
-                        baseLabel = displayName.substringBeforeLast('.').ifBlank { cleanTitle },
-                        ext = ext,
-                        rawBytes = rawBytes,
-                    )?.let { items.add(it) }
                 }
-            }
 
-            if (items.isEmpty()) {
-                packDir.deleteRecursively()
-                error("Không tìm thấy tệp sticker hợp lệ (.tgs, .webm, .webp, .gif, .png) trong lựa chọn.")
-            }
+                if (items.isEmpty()) {
+                    packDir.deleteRecursively()
+                    error("Không tìm thấy tệp sticker hợp lệ (.tgs, .webm, .webp, .gif, .png) trong lựa chọn.")
+                }
 
-            val pack = StickerPack(id = packId, title = cleanTitle, items = items)
-            saveOrReplacePack(pack)
-            pack
+                val pack = StickerPack(
+                    id = packId,
+                    title = cleanTitle,
+                    items = items,
+                    isInstalling = false,
+                    installedCount = items.size,
+                    totalCount = items.size,
+                )
+                saveOrReplacePack(pack)
+                pack
+            } catch (t: Throwable) {
+                removeTransientPackIfInstalling(packId)
+                throw t
+            }
         }
     }
 
@@ -555,6 +824,29 @@ class StickerStoreManager(
         }.getOrNull()
     }
 
+    private suspend fun upsertTransientPack(transientPack: StickerPack) {
+        mutex.withLock {
+            val current = _packs.value.toMutableList()
+            val existingIdx = current.indexOfFirst { it.id == transientPack.id }
+            if (existingIdx >= 0) {
+                current[existingIdx] = transientPack
+            } else {
+                val insertIdx = if (current.firstOrNull()?.id == FAVORITES_PACK_ID && current.first().items.isNotEmpty()) 1 else 0
+                current.add(insertIdx.coerceAtMost(current.size), transientPack)
+            }
+            _packs.value = current
+        }
+    }
+
+    private suspend fun removeTransientPackIfInstalling(packId: String) {
+        mutex.withLock {
+            val current = _packs.value
+            if (current.any { it.id == packId && it.isInstalling }) {
+                _packs.value = current.filterNot { it.id == packId && it.isInstalling }
+            }
+        }
+    }
+
     private suspend fun saveOrReplacePack(newPack: StickerPack) {
         mutex.withLock {
             val current = _packs.value.filterNot { it.id == newPack.id }.toMutableList()
@@ -567,7 +859,7 @@ class StickerStoreManager(
 
     private fun persistManifestLocked(packs: List<StickerPack>) {
         runCatching {
-            val serializable = packs.filter { !it.isBuiltIn }
+            val serializable = packs.filter { !it.isBuiltIn && !it.isInstalling }
             manifestFile.writeText(json.encodeToString(serializable))
         }
     }

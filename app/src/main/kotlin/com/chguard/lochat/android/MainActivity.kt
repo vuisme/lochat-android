@@ -546,14 +546,12 @@ private fun LoChatRootApp(
                             isBusy = isImportingStickers,
                             onDismiss = { showStickerImportDialog = false },
                             onImportTelegram = { link, token ->
-                                vm.importTelegramStickerPack(link, token) {
-                                    showStickerImportDialog = false
-                                }
+                                showStickerImportDialog = false
+                                vm.importTelegramStickerPack(link, token)
                             },
                             onImportLocalFiles = { title, uris ->
-                                vm.importLocalStickerPack(title, uris) {
-                                    showStickerImportDialog = false
-                                }
+                                showStickerImportDialog = false
+                                vm.importLocalStickerPack(title, uris)
                             },
                         )
                     }

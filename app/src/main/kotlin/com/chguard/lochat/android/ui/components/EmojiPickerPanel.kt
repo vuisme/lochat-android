@@ -46,6 +46,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -207,6 +208,21 @@ fun EmojiPickerPanel(
     var selectedEmojiTab by remember { mutableIntStateOf(0) }
     var selectedPackIndex by remember { mutableIntStateOf(0) }
     var packPendingDelete by remember { mutableStateOf<StickerPack?>(null) }
+    var lastAutoFocusedInstallingId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(stickerPacks) {
+        val installingIdx = stickerPacks.indexOfFirst { it.isInstalling }
+        if (installingIdx >= 0) {
+            val installingId = stickerPacks[installingIdx].id
+            if (installingId != lastAutoFocusedInstallingId) {
+                selectedPackIndex = installingIdx
+                lastAutoFocusedInstallingId = installingId
+                stickerMode = true
+            }
+        } else if (lastAutoFocusedInstallingId != null) {
+            lastAutoFocusedInstallingId = null
+        }
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -253,9 +269,9 @@ fun EmojiPickerPanel(
                         modifier = Modifier.height(32.dp),
                     ) {
                         if (isImportingStickers) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Đang tải...", style = MaterialTheme.typography.labelMedium)
+                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Thêm", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         } else {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
@@ -342,14 +358,27 @@ fun EmojiPickerPanel(
                                 onClick = { selectedPackIndex = idx },
                                 text = {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (pack.isInstalling) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(12.dp),
+                                                strokeWidth = 1.8.dp,
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                        }
+                                        val tabText = when {
+                                            pack.isFavorites -> "⭐ ${pack.title}"
+                                            pack.isInstalling && pack.totalCount > 0 -> "${pack.title} (${pack.installedCount}/${pack.totalCount})"
+                                            pack.isInstalling -> "${pack.title}…"
+                                            else -> pack.title
+                                        }
                                         Text(
-                                            text = if (pack.isFavorites) "⭐ ${pack.title}" else pack.title,
+                                            text = tabText,
                                             style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (safePackIdx == idx) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontWeight = if (safePackIdx == idx || pack.isInstalling) FontWeight.SemiBold else FontWeight.Normal,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (!pack.isBuiltIn && !pack.isFavorites && safePackIdx == idx) {
+                                        if (!pack.isBuiltIn && !pack.isFavorites && !pack.isInstalling && safePackIdx == idx) {
                                             Spacer(Modifier.width(4.dp))
                                             Icon(
                                                 imageVector = Icons.Rounded.DeleteOutline,
@@ -367,53 +396,128 @@ fun EmojiPickerPanel(
                     }
                 }
 
-                if (activePack == null || activePack.items.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (activePack?.isFavorites == true) {
-                                "Chưa có Sticker yêu thích. Nhấn giữ vào ảnh hoặc sticker trong phòng chat để lưu nhanh."
-                            } else {
-                                "Chưa có sticker trong gói này. Bấm 'Thêm kho Telegram' để nhập thêm."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 76.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(activePack.items, key = { it.id }) { item ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .size(76.dp)
-                                    .combinedClickable(
-                                        onClick = { onStickerSelected(item) },
-                                        onLongClick = {},
-                                    ),
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (activePack?.isInstalling == true) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Box(
-                                    modifier = Modifier.padding(4.dp),
-                                    contentAlignment = Alignment.Center,
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    StickerVisual(
-                                        localFilePath = item.localFilePath,
-                                        remoteUrl = item.remoteUrl,
-                                        mimeType = item.mimeType,
-                                        contentDescription = item.label,
-                                        modifier = Modifier.fillMaxSize(),
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp,
                                     )
+                                    Text(
+                                        text = "Đang cài \"${activePack.title}\"",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (activePack.totalCount > 0) {
+                                            "${activePack.installedCount}/${activePack.totalCount}"
+                                        } else {
+                                            "Đang kết nối…"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                if (activePack.totalCount > 0) {
+                                    val fraction = (activePack.installedCount.toFloat() / activePack.totalCount.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    LinearProgressIndicator(
+                                        progress = { fraction },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(999.dp)),
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(999.dp)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (activePack == null || (activePack.items.isEmpty() && !activePack.isInstalling)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (activePack?.isFavorites == true) {
+                                    "Chưa có Sticker yêu thích. Nhấn giữ vào ảnh hoặc sticker trong phòng chat để lưu nhanh."
+                                } else {
+                                    "Chưa có sticker trong gói này. Bấm 'Thêm kho Telegram' để nhập thêm."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else if (activePack.items.isEmpty() && activePack.isInstalling) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Đang tải sticker ở nền — bạn có thể đóng bảng này để nhắn tin bình thường.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 76.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(activePack.items, key = { it.id }) { item ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .size(76.dp)
+                                        .combinedClickable(
+                                            onClick = { onStickerSelected(item) },
+                                            onLongClick = {},
+                                        ),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(4.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        StickerVisual(
+                                            localFilePath = item.localFilePath,
+                                            remoteUrl = item.remoteUrl,
+                                            mimeType = item.mimeType,
+                                            contentDescription = item.label,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -461,6 +565,7 @@ fun StickerPackImportDialog(
     var modeTab by remember { mutableIntStateOf(0) }
     var telegramInput by remember { mutableStateOf("") }
     var botTokenInput by remember(savedBotToken) { mutableStateOf(savedBotToken) }
+    var showTokenEditor by remember(savedBotToken) { mutableStateOf(savedBotToken.isBlank()) }
     var customTitle by remember { mutableStateOf("") }
     var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
@@ -473,55 +578,111 @@ fun StickerPackImportDialog(
     }
 
     AlertDialog(
-        onDismissRequest = { if (!isBusy) onDismiss() },
-        title = { Text("Thêm kho Sticker") },
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Thêm Sticker",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .imePadding(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TabRow(selectedTabIndex = modeTab) {
-                    Tab(
-                        selected = modeTab == 0,
-                        onClick = { modeTab = 0 },
-                        text = { Text("Từ Telegram", maxLines = 1) },
-                    )
-                    Tab(
-                        selected = modeTab == 1,
-                        onClick = { modeTab = 1 },
-                        text = { Text("Tệp ZIP / Ảnh", maxLines = 1) },
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf("Telegram", "ZIP / Ảnh").forEachIndexed { idx, label ->
+                        val selected = modeTab == idx
+                        Surface(
+                            color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                            shape = RoundedCornerShape(8.dp),
+                            tonalElevation = if (selected) 1.dp else 0.dp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { modeTab = idx },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (modeTab == 0) {
                     OutlinedTextField(
                         value = telegramInput,
                         onValueChange = { telegramInput = it },
-                        label = { Text("Link hoặc tên gói Telegram", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { Text("Link hoặc tên gói", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         placeholder = { Text("t.me/addstickers/Animals", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+                        leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    OutlinedTextField(
-                        value = botTokenInput,
-                        onValueChange = { botTokenInput = it },
-                        label = { Text("Telegram Bot Token (tải trọn gói)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        placeholder = { Text("123456:ABC-... (@BotFather)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Text(
-                        text = "Mẹo: Nhập Bot Token 1 lần (tự lưu bảo mật) để tải trọn gói Sticker 512px sắc nét & ảnh động (.tgs 60fps / .webm / .webp) từ mọi link t.me/addstickers/... (nhập lại gói cũ để nâng cấp lên bản động sắc nét).",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (showTokenEditor) {
+                        OutlinedTextField(
+                            value = botTokenInput,
+                            onValueChange = { botTokenInput = it },
+                            label = { Text("Bot Token (@BotFather)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            placeholder = { Text("123456:ABC-... (nhập 1 lần)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (savedBotToken.isBlank()) {
+                            Text(
+                                text = "Tự lưu bảo mật cho các lần tải trọn gói động .tgs / .webm sau.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Bot Token đã lưu sẵn",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "Đổi",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { showTokenEditor = true }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 } else {
                     OutlinedTextField(
                         value = customTitle,
@@ -529,7 +690,7 @@ fun StickerPackImportDialog(
                         label = { Text("Tên gói Sticker", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         placeholder = { Text("Ví dụ: Meme Công Sở", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
 
@@ -546,7 +707,7 @@ fun StickerPackImportDialog(
                                 )
                             )
                         },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -573,23 +734,13 @@ fun StickerPackImportDialog(
                         onImportLocalFiles(customTitle.trim(), pickedUris)
                     }
                 },
-                enabled = !isBusy && (if (modeTab == 0) telegramInput.isNotBlank() else pickedUris.isNotEmpty()),
+                enabled = if (modeTab == 0) telegramInput.isNotBlank() else pickedUris.isNotEmpty(),
             ) {
-                if (isBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Đang nhập...")
-                } else {
-                    Text("Thêm gói")
-                }
+                Text(if (isBusy) "Thêm nền" else "Thêm gói")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isBusy) { Text("Đóng") }
+            TextButton(onClick = onDismiss) { Text("Đóng") }
         },
     )
 }

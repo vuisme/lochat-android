@@ -18,8 +18,8 @@ fun signingProp(key: String): String? =
     ?: System.getenv(key)?.takeIf { it.isNotBlank() }
     ?: localProps.getProperty(key)?.takeIf { it.isNotBlank() }
 
-val resolvedVersionCode = (project.findProperty("LOCHAT_VERSION_CODE") as? String)?.toIntOrNull() ?: 10000
-val resolvedVersionName = (project.findProperty("LOCHAT_VERSION_NAME") as? String)?.takeIf { it.isNotBlank() } ?: "1.0.0"
+val resolvedVersionCode = (project.findProperty("LOCHAT_VERSION_CODE") as? String)?.toIntOrNull() ?: 10001
+val resolvedVersionName = (project.findProperty("LOCHAT_VERSION_NAME") as? String)?.takeIf { it.isNotBlank() } ?: "1.0.1"
 
 val releaseStorePath = signingProp("LOCHAT_KEYSTORE_PATH")
 val releaseStoreFile = releaseStorePath?.let { rootProject.file(it) }?.takeIf { it.isFile }

@@ -102,6 +102,46 @@ class MatrixClientEngine(
             return host == "lochat.com" || host.endsWith(".lochat.com")
         }
 
+        /**
+         * Builds the `m.sticker` JSON content matching official LoChat / Dimension (`sendStickerMessage`
+         * in `webapp.asar`): always uses top-level `url` + `info.thumbnail_url` (`mxc://...`) even
+         * inside Megolm E2EE rooms so iOS, Web, Desktop, and Android render `.tgs` and `image/gif`
+         * stickers natively instead of falling back to a file download card.
+         */
+        internal fun buildStickerEventPayload(
+            body: String,
+            mxcUri: String,
+            mimeType: String,
+            sizeBytes: Int,
+            width: Int,
+            height: Int,
+            thumbnailMxcUri: String = mxcUri,
+            thumbnailMimeType: String = mimeType,
+            thumbnailSizeBytes: Int = sizeBytes,
+        ): JsonObject = buildJsonObject {
+            put("body", JsonPrimitive(body))
+            put("url", JsonPrimitive(mxcUri))
+            put(
+                "info",
+                buildJsonObject {
+                    put("mimetype", JsonPrimitive(mimeType))
+                    put("size", JsonPrimitive(sizeBytes))
+                    put("w", JsonPrimitive(width.coerceAtLeast(64)))
+                    put("h", JsonPrimitive(height.coerceAtLeast(64)))
+                    put("thumbnail_url", JsonPrimitive(thumbnailMxcUri))
+                    put(
+                        "thumbnail_info",
+                        buildJsonObject {
+                            put("mimetype", JsonPrimitive(thumbnailMimeType))
+                            put("size", JsonPrimitive(thumbnailSizeBytes))
+                            put("w", JsonPrimitive(width.coerceAtLeast(64)))
+                            put("h", JsonPrimitive(height.coerceAtLeast(64)))
+                        }
+                    )
+                }
+            )
+        }
+
         private val LoChatUserPermalinkRegex = Regex(
             """https?://(?:[a-zA-Z0-9.-]*\.)?lochat\.com/#/(?:user/)?((?:@|%40)[^/?#"&\s<>()]+)""",
             RegexOption.IGNORE_CASE,
@@ -4890,6 +4930,17 @@ class MatrixClientEngine(
                                 put("mimetype", JsonPrimitive(c.mimeType))
                                 c.width?.let { put("w", JsonPrimitive(it)) }
                                 c.height?.let { put("h", JsonPrimitive(it)) }
+                                if (c.thumbnailEncryptedFile != null) {
+                                    put(
+                                        "thumbnail_file",
+                                        cryptoEngine.encryptedFileToJson(
+                                            c.thumbnailMxcUrl ?: c.mxcUrl,
+                                            c.thumbnailEncryptedFile,
+                                        )
+                                    )
+                                } else if (!c.thumbnailMxcUrl.isNullOrBlank()) {
+                                    put("thumbnail_url", JsonPrimitive(c.thumbnailMxcUrl))
+                                }
                             }
                         )
                     }
@@ -5214,6 +5265,10 @@ class MatrixClientEngine(
         cachedPlainMxc: String? = null,
         localPreviewUri: String? = null,
         onCachePlainMxc: ((String) -> Unit)? = null,
+        thumbnailBytes: ByteArray? = null,
+        thumbnailMimeType: String? = null,
+        cachedPlainThumbnailMxc: String? = null,
+        onCachePlainThumbnailMxc: ((String) -> Unit)? = null,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val session = currentSession ?: return@withContext Result.failure(IllegalStateException("Chưa đăng nhập."))
         val base = session.homeserverUrl.removeSuffix("/")
@@ -5248,68 +5303,61 @@ class MatrixClientEngine(
         }
 
         runCatching {
-            val (isEncryptedRoom, _) = resolveRoomEncryptionAndMembers(session, roomId)
-            val mxcUri: String
-            val finalEncInfo: EncryptedFileInfo?
+            val validThumbBytes = thumbnailBytes?.takeIf { it.isNotEmpty() }
+            val resolvedThumbMime = thumbnailMimeType?.takeIf { it.isNotBlank() } ?: "image/png"
 
-            if (isEncryptedRoom) {
-                val (cipherBytes, encInfo) = cryptoEngine.encryptAttachment(bytes)
-                mxcUri = uploadMediaWithFallback(
+            // Official LoChat (`sendStickerMessage` in webapp.asar) always sends stickers with plain
+            // `url` + `info.thumbnail_url` MXC URIs (including inside Megolm-encrypted rooms).
+            val reused = cachedPlainMxc?.takeIf { it.startsWith("mxc://") }
+            val mxcUri: String = if (reused != null) {
+                reused
+            } else {
+                val ext = if (mimeType.equals("image/tgs", ignoreCase = true)) "tgs" else mimeType.substringAfter('/', "webp")
+                val uploaded = uploadMediaWithFallback(
                     session = session,
                     base = base,
-                    primaryUrl = "$base/_matrix/media/v3/upload",
-                    contentType = "application/octet-stream",
-                    payloadBytes = cipherBytes,
+                    primaryUrl = "$base/_matrix/media/v3/upload?filename=sticker.$ext",
+                    contentType = mimeType,
+                    payloadBytes = bytes,
                 )
-                finalEncInfo = encInfo.copy(url = mxcUri)
-            } else {
-                val reused = cachedPlainMxc?.takeIf { it.startsWith("mxc://") }
-                if (reused != null) {
-                    mxcUri = reused
-                } else {
-                    mxcUri = uploadMediaWithFallback(
-                        session = session,
-                        base = base,
-                        primaryUrl = "$base/_matrix/media/v3/upload?filename=sticker.${mimeType.substringAfter('/', "webp")}",
-                        contentType = mimeType,
-                        payloadBytes = bytes,
-                    )
-                    onCachePlainMxc?.invoke(mxcUri)
-                }
-                finalEncInfo = null
+                onCachePlainMxc?.invoke(uploaded)
+                uploaded
             }
 
-            val payload = buildJsonObject {
-                put("body", JsonPrimitive(cleanLabel))
-                if (finalEncInfo != null) {
-                    put("file", cryptoEngine.encryptedFileToJson(mxcUri, finalEncInfo))
+            val thumbMxcUri: String = if (validThumbBytes != null) {
+                val reusedThumb = cachedPlainThumbnailMxc?.takeIf { it.startsWith("mxc://") }
+                if (reusedThumb != null) {
+                    reusedThumb
                 } else {
-                    put("url", JsonPrimitive(mxcUri))
+                    val thumbExt = resolvedThumbMime.substringAfter('/', "png")
+                    val uploadedThumb = uploadMediaWithFallback(
+                        session = session,
+                        base = base,
+                        primaryUrl = "$base/_matrix/media/v3/upload?filename=sticker_thumb.$thumbExt",
+                        contentType = resolvedThumbMime,
+                        payloadBytes = validThumbBytes,
+                    )
+                    onCachePlainThumbnailMxc?.invoke(uploadedThumb)
+                    uploadedThumb
                 }
-                put(
-                    "info",
-                    buildJsonObject {
-                        put("mimetype", JsonPrimitive(mimeType))
-                        put("size", JsonPrimitive(bytes.size))
-                        put("w", JsonPrimitive(width.coerceAtLeast(64)))
-                        put("h", JsonPrimitive(height.coerceAtLeast(64)))
-                        if (finalEncInfo != null) {
-                            put("thumbnail_file", cryptoEngine.encryptedFileToJson(mxcUri, finalEncInfo))
-                        } else {
-                            put("thumbnail_url", JsonPrimitive(mxcUri))
-                        }
-                        put(
-                            "thumbnail_info",
-                            buildJsonObject {
-                                put("mimetype", JsonPrimitive(mimeType))
-                                put("size", JsonPrimitive(bytes.size))
-                                put("w", JsonPrimitive(width.coerceAtLeast(64)))
-                                put("h", JsonPrimitive(height.coerceAtLeast(64)))
-                            }
-                        )
-                    }
-                )
+            } else {
+                mxcUri
             }
+
+            val thumbSizeBytes = validThumbBytes?.size ?: bytes.size
+            val thumbMimeForInfo = if (validThumbBytes != null) resolvedThumbMime else mimeType
+
+            val payload = buildStickerEventPayload(
+                body = cleanLabel,
+                mxcUri = mxcUri,
+                mimeType = mimeType,
+                sizeBytes = bytes.size,
+                width = width,
+                height = height,
+                thumbnailMxcUri = thumbMxcUri,
+                thumbnailMimeType = thumbMimeForInfo,
+                thumbnailSizeBytes = thumbSizeBytes,
+            )
 
             val remoteId = sendRoomEventAutoE2ee(
                 session = session,
@@ -5325,7 +5373,9 @@ class MatrixClientEngine(
                 mimeType = mimeType,
                 width = width,
                 height = height,
-                encryptedFile = finalEncInfo,
+                encryptedFile = null,
+                thumbnailMxcUrl = thumbMxcUri,
+                thumbnailEncryptedFile = null,
                 localPreviewUri = localPreviewUri,
             )
 

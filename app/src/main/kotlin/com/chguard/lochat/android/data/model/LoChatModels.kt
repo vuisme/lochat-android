@@ -1,6 +1,7 @@
 package com.chguard.lochat.android.data.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /**
  * Official LoChat client platform profiles recognized by auth.lochat.com (module 71128).
@@ -340,6 +341,9 @@ data class StickerPack(
     val isBuiltIn: Boolean = false,
     val isFavorites: Boolean = false,
     val items: List<StickerItem> = emptyList(),
+    @Transient val isInstalling: Boolean = false,
+    @Transient val installedCount: Int = 0,
+    @Transient val totalCount: Int = 0,
 )
 
 data class PollOption(

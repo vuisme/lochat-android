@@ -144,6 +144,7 @@ class LoChatViewModel(
 
     private val _isImportingStickers = MutableStateFlow(false)
     val isImportingStickers: StateFlow<Boolean> = _isImportingStickers.asStateFlow()
+    private val activeStickerImportCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -490,7 +491,14 @@ class LoChatViewModel(
                     shareRemoteMediaExternally(context, c.mxcUrl, c.encryptedFile, c.mimeType, c.fileName)
                 }
                 is MessageContent.Sticker -> {
-                    shareRemoteMediaExternally(context, c.mxcUrl, c.encryptedFile, c.mimeType, "${c.body}.webp")
+                    val ext = when {
+                        c.mimeType.contains("tgs", ignoreCase = true) || c.mimeType.contains("json", ignoreCase = true) -> "json"
+                        c.mimeType.contains("gif", ignoreCase = true) -> "gif"
+                        c.mimeType.contains("png", ignoreCase = true) -> "png"
+                        c.mimeType.contains("jpeg", ignoreCase = true) || c.mimeType.contains("jpg", ignoreCase = true) -> "jpg"
+                        else -> "webp"
+                    }
+                    shareRemoteMediaExternally(context, c.mxcUrl, c.encryptedFile, c.mimeType, "${c.body}.$ext")
                 }
                 is MessageContent.Audio -> {
                     shareRemoteMediaExternally(context, c.mxcUrl, c.encryptedFile, c.mimeType, c.body)
@@ -1413,19 +1421,35 @@ class LoChatViewModel(
             }
 
             bytesResult.fold(
-                onSuccess = { bytes ->
-                    val cachedMxc = item.mxcUrl ?: container.stickerStore.getCachedMxcForBytes(bytes, session.homeserverUrl)
+                onSuccess = { rawBytes ->
+                    val prepared = container.stickerStore.prepareStickerForSend(item, rawBytes)
+                    val cachedMxc = if (prepared.canReuseItemMxc) {
+                        item.mxcUrl ?: container.stickerStore.getCachedMxcForBytes(prepared.bytes, session.homeserverUrl)
+                    } else {
+                        container.stickerStore.getCachedMxcForBytes(prepared.bytes, session.homeserverUrl)
+                    }
+                    val cachedThumbMxc = prepared.thumbnailBytes?.let {
+                        container.stickerStore.getCachedMxcForBytes(it, session.homeserverUrl)
+                    }
                     container.matrixEngine.sendSticker(
                         roomId = roomId,
                         label = item.label,
-                        mimeType = item.mimeType,
-                        bytes = bytes,
-                        width = item.width,
-                        height = item.height,
+                        mimeType = prepared.mimeType,
+                        bytes = prepared.bytes,
+                        width = prepared.width,
+                        height = prepared.height,
                         cachedPlainMxc = cachedMxc,
-                        localPreviewUri = item.localFilePath,
+                        localPreviewUri = prepared.localPreviewPath ?: item.localFilePath,
                         onCachePlainMxc = { uploadedMxc ->
-                            container.stickerStore.cacheMxcForBytes(bytes, session.homeserverUrl, uploadedMxc)
+                            container.stickerStore.cacheMxcForBytes(prepared.bytes, session.homeserverUrl, uploadedMxc)
+                        },
+                        thumbnailBytes = prepared.thumbnailBytes,
+                        thumbnailMimeType = prepared.thumbnailMimeType,
+                        cachedPlainThumbnailMxc = cachedThumbMxc,
+                        onCachePlainThumbnailMxc = { uploadedThumbMxc ->
+                            prepared.thumbnailBytes?.let { thumbBytes ->
+                                container.stickerStore.cacheMxcForBytes(thumbBytes, session.homeserverUrl, uploadedThumbMxc)
+                            }
                         },
                     ).onFailure { err ->
                         _snackbarMessage.value = err.message ?: "Gửi sticker thất bại."
@@ -1443,19 +1467,22 @@ class LoChatViewModel(
         botToken: String,
         onComplete: () -> Unit = {},
     ) {
-        if (_isImportingStickers.value) return
+        activeStickerImportCount.incrementAndGet()
+        _isImportingStickers.value = true
         viewModelScope.launch {
-            _isImportingStickers.value = true
-            container.stickerStore.importTelegramStickerPack(linkOrSlug.trim(), botToken.trim()).fold(
-                onSuccess = { pack ->
-                    _snackbarMessage.value = "Đã thêm gói \"${pack.title}\" (${pack.items.size} sticker)."
-                    onComplete()
-                },
-                onFailure = { err ->
-                    _snackbarMessage.value = err.message ?: "Nhập gói Telegram thất bại."
-                },
-            )
-            _isImportingStickers.value = false
+            try {
+                container.stickerStore.importTelegramStickerPack(linkOrSlug.trim(), botToken.trim()).fold(
+                    onSuccess = { pack ->
+                        _snackbarMessage.value = "Đã thêm gói \"${pack.title}\" (${pack.items.size} sticker)."
+                        onComplete()
+                    },
+                    onFailure = { err ->
+                        _snackbarMessage.value = err.message ?: "Nhập gói Telegram thất bại."
+                    },
+                )
+            } finally {
+                _isImportingStickers.value = activeStickerImportCount.decrementAndGet() > 0
+            }
         }
     }
 
@@ -1464,19 +1491,22 @@ class LoChatViewModel(
         uris: List<Uri>,
         onComplete: () -> Unit = {},
     ) {
-        if (_isImportingStickers.value) return
+        activeStickerImportCount.incrementAndGet()
+        _isImportingStickers.value = true
         viewModelScope.launch {
-            _isImportingStickers.value = true
-            container.stickerStore.importManualPackFromUris(title.trim(), uris).fold(
-                onSuccess = { pack ->
-                    _snackbarMessage.value = "Đã tạo gói \"${pack.title}\" (${pack.items.size} sticker)."
-                    onComplete()
-                },
-                onFailure = { err ->
-                    _snackbarMessage.value = err.message ?: "Không thể tạo gói sticker."
-                },
-            )
-            _isImportingStickers.value = false
+            try {
+                container.stickerStore.importManualPackFromUris(title.trim(), uris).fold(
+                    onSuccess = { pack ->
+                        _snackbarMessage.value = "Đã tạo gói \"${pack.title}\" (${pack.items.size} sticker)."
+                        onComplete()
+                    },
+                    onFailure = { err ->
+                        _snackbarMessage.value = err.message ?: "Không thể tạo gói sticker."
+                    },
+                )
+            } finally {
+                _isImportingStickers.value = activeStickerImportCount.decrementAndGet() > 0
+            }
         }
     }
 
